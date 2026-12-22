@@ -110,6 +110,8 @@ type UdpHub struct {
 	// CFPilot 曾把这些帧塞进活跃 link 的 recv 队列，切 WSS 后 UDP 打洞探测无人处理
 	// （真机 txFrames 暴涨、rxFrames 不涨）—— CROSS_PROJECT_SYNC §11.5 指出这是移植 bug。
 	onControl func(*net.UDPAddr, []byte)
+	// Phase 2：来自未知源地址、但帧头指向已有直连对端的候选地址（尚未认证）。
+	onUnauthHint func(NodeID, uint64, *net.UDPAddr)
 }
 
 // listenDualStack 在 [::]:port 上建一个 IPv4/IPv6 双栈 UDP socket。
@@ -187,6 +189,9 @@ func newUdpHub(bindAddr string, dualStack bool, onIncoming func(NodeID, *net.UDP
 			return nil, fmt.Errorf("mesh udp: 绑定 %s 失败: %w", bindAddr, err)
 		}
 	}
+	// Phase 1：尝试启用 OS 级 DF（Don't Fragment），使超限探测触发真实 EMSGSIZE。
+	// 不支持的平台/内核静默降级，不阻塞节点启动（对齐上游 pmtu::set_dont_fragment）。
+	_ = setUDPDontFragment(conn)
 	local := conn.LocalAddr().(*net.UDPAddr)
 	h := &UdpHub{
 		conn:       conn,
@@ -393,6 +398,13 @@ func (h *UdpHub) SetControlHandler(fn func(*net.UDPAddr, []byte)) {
 	h.mu.Unlock()
 }
 
+// SetUnauthHintHandler 设置未认证候选源地址回调（仅在帧通过 AEAD 后消费）。
+func (h *UdpHub) SetUnauthHintHandler(fn func(NodeID, uint64, *net.UDPAddr)) {
+	h.mu.Lock()
+	h.onUnauthHint = fn
+	h.mu.Unlock()
+}
+
 // dispatch 把帧按源地址投进对应队列；新地址则建链路并上报。
 //
 // 返回该数据报的**入口分类**（W3 分账）：每条 return 路径都必须给出一个分类，
@@ -484,6 +496,25 @@ func (h *UdpHub) dispatch(remote *net.UDPAddr, frame []byte) rxClass {
 	parsed, err := Decode(frame)
 	if err != nil {
 		return rxClassMalformed
+	}
+	// Phase 2：已有活跃直连对端从新源地址发来非握手帧时，绝不据此直接改链路。
+	// 只记未认证候选并让当前链路继续接收，等 AEAD+防重放通过后再走 MRBD 挑战。
+	if parsed.Type != MsgHandshake {
+		h.mu.Lock()
+		active := h.byNode[parsed.Src]
+		if active != nil && !active.relayed && active.addr != nil && !sameUDPAddr(active.addr, remote) {
+			hint := h.onUnauthHint
+			h.mu.Unlock()
+			if hint != nil {
+				hint(parsed.Src, parsed.Counter, canonicalAddr(remote))
+			}
+			h.enqueue(active, frame)
+			if class == rxClassControl {
+				return class
+			}
+			return rxClassDiscovered
+		}
+		h.mu.Unlock()
 	}
 	h.mu.Lock()
 	// 双重检查（并发首包）
@@ -583,6 +614,37 @@ func (h *UdpHub) SendProbeTo(ctx context.Context, addr *net.UDPAddr, frame []byt
 	return err
 }
 
+// writeFramesTo 向同一目的地址发送一批帧：Linux 显式开启 GSO 时先尝试 UDP_SEGMENT
+// 聚合，其余帧（或未开启/不支持时）退回普通逐帧 WriteToUDP。
+func (h *UdpHub) writeFramesTo(wire *net.UDPAddr, frames [][]byte) error {
+	if len(frames) == 0 {
+		return nil
+	}
+	if n, attempted, err := sendGSOBatch(h.conn, h.socketIsV6, frames, wire); attempted {
+		if err != nil {
+			return err
+		}
+		if n > len(frames) {
+			n = len(frames)
+		}
+		frames = frames[n:]
+	}
+	for _, frame := range frames {
+		if _, err := h.conn.WriteToUDP(frame, wire); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SendFramesTo 向任意地址批量发送完整线速帧（对齐上游 send_frames_to）。
+func (h *UdpHub) SendFramesTo(ctx context.Context, addr *net.UDPAddr, frames [][]byte) error {
+	if addr == nil {
+		return fmt.Errorf("mesh udp: 目标地址为空")
+	}
+	return h.writeFramesTo(h.wireAddr(canonicalAddr(addr)), frames)
+}
+
 // Close 关闭 socket 并等待 demux 退出。
 func (h *UdpHub) Close() error {
 	h.mu.Lock()
@@ -607,8 +669,81 @@ type hubLink struct {
 func (l *hubLink) IsRelayed() bool { return l.relayed }
 
 func (l *hubLink) Send(ctx context.Context, frame []byte) error {
-	_, err := l.hub.conn.WriteToUDP(frame, l.hub.wireAddr(l.addr))
+	l.hub.mu.RLock()
+	addr := l.addr
+	l.hub.mu.RUnlock()
+	if addr == nil {
+		return fmt.Errorf("mesh udp: 链路地址为空")
+	}
+	_, err := l.hub.conn.WriteToUDP(frame, l.hub.wireAddr(addr))
 	return err
+}
+
+// SendBatch 向该链路当前目的地址批量发送帧（Linux 可合并 GSO）。
+func (l *hubLink) SendBatch(ctx context.Context, frames [][]byte) error {
+	if len(frames) == 0 {
+		return nil
+	}
+	l.hub.mu.RLock()
+	addr := l.addr
+	l.hub.mu.RUnlock()
+	if addr == nil {
+		return fmt.Errorf("mesh udp: 链路地址为空")
+	}
+	return l.hub.writeFramesTo(l.hub.wireAddr(addr), frames)
+}
+
+// MigrateDirectNode 对指定 NodeID 的当前直连 hubLink 执行认证迁移。
+func (h *UdpHub) MigrateDirectNode(node NodeID, newAddr *net.UDPAddr, drainMS uint64) bool {
+	h.mu.RLock()
+	link := h.byNode[node]
+	h.mu.RUnlock()
+	if link == nil {
+		return false
+	}
+	return h.MigrateDirect(link, newAddr, drainMS)
+}
+
+// MigrateDirect 原地把活跃直连 hubLink 迁移到认证通过的新源地址（不重握手、保留队列与接收循环）。
+// 旧地址映射保留 drainMS 以吸收在途乱序包，随后仅在同名映射仍指向本链路时删除。
+func (h *UdpHub) MigrateDirect(link PeerLink, newAddr *net.UDPAddr, drainMS uint64) bool {
+	hl, ok := link.(*hubLink)
+	if !ok || hl == nil || hl.hub != h || newAddr == nil {
+		return false
+	}
+	newAddr = canonicalAddr(newAddr)
+	newKey := newAddr.String()
+	h.mu.Lock()
+	if hl.relayed {
+		h.mu.Unlock()
+		return false
+	}
+	oldAddr := hl.addr
+	if sameUDPAddr(oldAddr, newAddr) {
+		h.mu.Unlock()
+		return false
+	}
+	oldKey := ""
+	if oldAddr != nil {
+		oldKey = canonicalAddr(oldAddr).String()
+		if cur, ok := h.peers[oldKey]; ok && cur == hl {
+			delete(h.peers, oldKey)
+		}
+	}
+	hl.addr = newAddr
+	h.peers[newKey] = hl
+	h.byNode[hl.nodeID] = hl
+	h.mu.Unlock()
+	if oldKey != "" && drainMS > 0 {
+		time.AfterFunc(time.Duration(drainMS)*time.Millisecond, func() {
+			h.mu.Lock()
+			if cur, ok := h.peers[oldKey]; ok && cur == hl {
+				delete(h.peers, oldKey)
+			}
+			h.mu.Unlock()
+		})
+	}
+	return true
 }
 
 func (l *hubLink) SendProbe(ctx context.Context, frame []byte) error {
@@ -627,10 +762,13 @@ func (l *hubLink) Recv(ctx context.Context) ([]byte, error) {
 // PeerAddr 返回对端传输层地址；中继腿没有真实对端地址，返回 nil
 // （探针与面板都不该把它当成直连地址）。
 func (l *hubLink) PeerAddr() *net.UDPAddr {
-	if l.relayed {
+	l.hub.mu.RLock()
+	relayed, addr := l.relayed, l.addr
+	l.hub.mu.RUnlock()
+	if relayed {
 		return nil
 	}
-	return l.addr
+	return addr
 }
 
 func (l *hubLink) Close() error {

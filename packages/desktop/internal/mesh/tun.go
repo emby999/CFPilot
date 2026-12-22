@@ -84,7 +84,9 @@ type Status struct {
 	// Reflexive6 是 IPv6 反射地址（无 NAT 时即本机全球地址，免映射直连依据）。
 	Reflexive6 string `json:"reflexive6,omitempty"`
 	// Listen 是 UDP 监听地址；排查「对端连不到我」时第一眼看它。
-	Listen    string `json:"listen,omitempty"`
+	Listen string `json:"listen,omitempty"`
+	// TCPListen 是实际生效的 TCP 直连监听地址（端口顺延后与配置值可能不同）。
+	TCPListen string `json:"tcpListen,omitempty"`
 	Peers     []Peer `json:"peers,omitempty"`
 	UptimeSec int64  `json:"uptimeSec,omitempty"`
 
@@ -122,6 +124,15 @@ type Status struct {
 	Routes int `json:"routes"`
 	// OversizedDescriptors 是因单帧超限被丢弃的 Gossip 描述符/分片计数。
 	OversizedDescriptors uint64 `json:"oversizedDescriptors,omitempty"`
+	// Phase 1：每路径 DPLPMTUD 状态（pmtuStatus 对齐上游 RPC 字段）。
+	PMTUStatus []PmtuPeerSnapshot `json:"pmtuStatus,omitempty"`
+	// Phase 2：认证重绑定计数与路径偏好/反熵诊断。
+	Rebinding           *RebindMetrics `json:"rebinding,omitempty"`
+	GossipDigestMatched uint64         `json:"gossipDigestMatched,omitempty"`
+	RouteRebuilds       uint64         `json:"routeRebuilds,omitempty"`
+	PathPreference      string         `json:"pathPreference,omitempty"`
+	PeerRelayEnabled    bool           `json:"peerRelayEnabled,omitempty"`
+	QoSDropped          uint64         `json:"qosDropped,omitempty"`
 	// Health 是所有对端里最差的一档（green/yellow/red/unknown，W3 见 health.go）。
 	Health string `json:"health,omitempty"`
 	// HubRX 是 hub 入站七类分账（W3）：total 恒等于七类之和，残差应恒为 0。
